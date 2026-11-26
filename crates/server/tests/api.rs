@@ -8,7 +8,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sing_portal_core::protocol::{AgentMessage, ServerMessage};
 use sing_portal_server::{AppState, ServerConfig, agent_router, router};
-use sing_portal_store::Measurement;
+use sing_portal_store::{Measurement, SelectionMode};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -421,6 +421,7 @@ async fn agent_over_websocket_receives_state_and_reports_status() {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure: true,
+                supports_selection_query: false,
             })
             .unwrap()
             .into(),
@@ -645,6 +646,7 @@ async fn evaluation_skips_a_candidate_that_fails_the_egress_check() {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure: true,
+                supports_selection_query: false,
             })
             .unwrap()
             .into(),
@@ -679,6 +681,10 @@ async fn evaluation_skips_a_candidate_that_fails_the_egress_check() {
                     agent_selects.lock().unwrap().push(outbound);
                     AgentMessage::SelectResult { id, applied: true }
                 }
+                ServerMessage::CurrentSelection { id } => AgentMessage::SelectionResult {
+                    id,
+                    selection: "s_auto".into(),
+                },
                 ServerMessage::Test { id, kind, tag, .. } => {
                     if kind == "latency" {
                         let latency = if tag.contains("US 01") { 10.0 } else { 30.0 };
@@ -812,6 +818,7 @@ async fn keeps_latency_for_nodes_that_miss_the_bandwidth_round() {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure: true,
+                supports_selection_query: false,
             })
             .unwrap()
             .into(),
@@ -845,6 +852,10 @@ async fn keeps_latency_for_nodes_that_miss_the_bandwidth_round() {
                 ServerMessage::Select { id, .. } => {
                     AgentMessage::SelectResult { id, applied: true }
                 }
+                ServerMessage::CurrentSelection { id } => AgentMessage::SelectionResult {
+                    id,
+                    selection: "s_auto".into(),
+                },
                 ServerMessage::Test { id, kind, tag, .. } => match kind.as_str() {
                     "latency" => AgentMessage::TestResult {
                         id,
@@ -953,6 +964,7 @@ async fn degraded_egress_status_starts_a_recovery_evaluation() {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure: true,
+                supports_selection_query: false,
             })
             .unwrap()
             .into(),
@@ -1030,6 +1042,7 @@ async fn agent_ws_requires_the_configured_token() {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure: true,
+                supports_selection_query: false,
             })
             .unwrap()
             .into(),
@@ -1087,12 +1100,27 @@ fn with_bearer(url: &str, token: &str) -> tokio_tungstenite::tungstenite::http::
 /// so a test can tell a real evaluation from a skipped one.
 struct RecordingAgent {
     probes: Arc<Mutex<Vec<String>>>,
+    messages: Arc<Mutex<Vec<ServerMessage>>>,
+    commands: tokio::sync::mpsc::Sender<AgentMessage>,
+    current: Arc<Mutex<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RecordingAgent {
     fn probes(&self) -> Vec<String> {
         self.probes.lock().unwrap().clone()
+    }
+
+    fn messages(&self) -> Vec<ServerMessage> {
+        self.messages.lock().unwrap().clone()
+    }
+
+    async fn send(&self, message: AgentMessage) {
+        self.commands.send(message).await.unwrap();
+    }
+
+    fn set_current(&self, selection: &str) {
+        *self.current.lock().unwrap() = selection.to_string();
     }
 }
 
@@ -1122,6 +1150,7 @@ async fn recording_agent(app: &TestApp, auto_measure: bool) -> RecordingAgent {
                 name: "home".into(),
                 version: "test".into(),
                 auto_measure,
+                supports_selection_query: true,
             })
             .unwrap()
             .into(),
@@ -1131,43 +1160,61 @@ async fn recording_agent(app: &TestApp, auto_measure: bool) -> RecordingAgent {
 
     let probes = Arc::new(Mutex::new(Vec::<String>::new()));
     let recorder = probes.clone();
+    let messages = Arc::new(Mutex::new(Vec::<ServerMessage>::new()));
+    let transcript = messages.clone();
+    let current = Arc::new(Mutex::new("s_auto".to_string()));
+    let observed = current.clone();
+    let (commands, mut command_rx) = tokio::sync::mpsc::channel::<AgentMessage>(16);
     let agent = tokio::spawn(async move {
-        while let Some(frame) = socket.next().await {
-            let Ok(Message::Text(text)) = frame else {
-                break;
-            };
-            let Ok(message) = serde_json::from_str::<ServerMessage>(&text) else {
-                continue;
-            };
+        loop {
+            let reply = tokio::select! {
+                frame = socket.next() => {
+                    let Some(frame) = frame else {
+                        break;
+                    };
+                    let Ok(Message::Text(text)) = frame else {
+                        break;
+                    };
+                    let Ok(message) = serde_json::from_str::<ServerMessage>(&text) else {
+                        continue;
+                    };
+                    transcript.lock().unwrap().push(message.clone());
 
-            let reply = match message {
-                ServerMessage::Sync {
-                    id,
-                    revision,
-                    selection,
-                    ..
-                } => AgentMessage::SyncResult {
-                    id,
-                    revision,
-                    selection,
-                    health: "ok".into(),
-                    error: String::new(),
-                    applied: false,
-                },
-                ServerMessage::Select { id, .. } => {
-                    AgentMessage::SelectResult { id, applied: true }
-                }
-                ServerMessage::Test { id, kind, tag } => {
-                    recorder.lock().unwrap().push(tag.clone());
-                    AgentMessage::TestResult {
-                        id,
-                        kind,
-                        latency_ms: Some(if tag.contains("US 01") { 10.0 } else { 30.0 }),
-                        down_mbps: Some(100.0),
-                        up_mbps: None,
-                        responsiveness: None,
+                    match message {
+                        ServerMessage::Sync {
+                            id,
+                            revision,
+                            selection,
+                            ..
+                        } => AgentMessage::SyncResult {
+                            id,
+                            revision,
+                            selection,
+                            health: "ok".into(),
+                            error: String::new(),
+                            applied: false,
+                        },
+                        ServerMessage::Select { id, .. } => {
+                            AgentMessage::SelectResult { id, applied: true }
+                        }
+                        ServerMessage::Test { id, kind, tag } => {
+                            recorder.lock().unwrap().push(tag.clone());
+                            AgentMessage::TestResult {
+                                id,
+                                kind,
+                                latency_ms: Some(if tag.contains("US 01") { 10.0 } else { 30.0 }),
+                                down_mbps: Some(100.0),
+                                up_mbps: None,
+                                responsiveness: None,
+                            }
+                        }
+                        ServerMessage::CurrentSelection { id } => AgentMessage::SelectionResult {
+                            id,
+                            selection: observed.lock().unwrap().clone(),
+                        },
                     }
                 }
+                Some(message) = command_rx.recv() => message,
             };
 
             if socket
@@ -1189,6 +1236,9 @@ async fn recording_agent(app: &TestApp, auto_measure: bool) -> RecordingAgent {
 
     RecordingAgent {
         probes,
+        messages,
+        commands,
+        current,
         tasks: vec![server, agent],
     }
 }
@@ -1256,6 +1306,322 @@ async fn a_person_can_still_measure_a_machine_that_skips_automatic_runs() {
     assert!(
         !agent.probes().is_empty(),
         "an explicit evaluation is not gated by the schedule setting"
+    );
+}
+
+#[tokio::test]
+async fn enabling_auto_reuses_the_last_measurements() {
+    let app = app().await;
+    create_subscription(&app, "Provider A").await;
+    let agent = recording_agent(&app, true).await;
+
+    app.state
+        .store()
+        .set_selection_mode("home", SelectionMode::Manual)
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .set_selection("home", "provider-a · JP 02")
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .replace_measurements(
+            "home",
+            &[
+                Measurement {
+                    node_name: "home".into(),
+                    tag: "provider-a · US 01".into(),
+                    latency_ms: Some(10.0),
+                    down_mbps: Some(50.0),
+                    score: 0.0,
+                    measured_at: 100,
+                },
+                Measurement {
+                    node_name: "home".into(),
+                    tag: "provider-a · JP 02".into(),
+                    latency_ms: Some(120.0),
+                    down_mbps: Some(10.0),
+                    score: 0.0,
+                    measured_at: 100,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let response = router(app.state.clone())
+        .oneshot(
+            request("PUT", "/api/nodes/home/mode")
+                .body(Body::from(json!({ "mode": "auto" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = body_json(response).await;
+    assert_eq!(body["mode"], "auto");
+    assert_eq!(body["selection"], "provider-a · US 01");
+    assert_eq!(body["source"], "cached");
+    assert_eq!(
+        app.state
+            .store()
+            .selection("home")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("provider-a · US 01")
+    );
+    assert!(
+        agent.probes().is_empty(),
+        "turning auto on must reuse stored measurements, got {:?}",
+        agent.probes()
+    );
+    assert!(
+        app.state.evaluation("home").await.is_none(),
+        "no evaluation should start when cached measurements decide"
+    );
+}
+
+#[tokio::test]
+async fn enabling_auto_uses_newer_manual_tests() {
+    let app = app().await;
+    create_subscription(&app, "Provider A").await;
+    let agent = recording_agent(&app, true).await;
+
+    app.state
+        .store()
+        .set_selection_mode("home", SelectionMode::Manual)
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .set_selection("home", "provider-a · US 01")
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .replace_measurements(
+            "home",
+            &[
+                Measurement {
+                    node_name: "home".into(),
+                    tag: "provider-a · US 01".into(),
+                    latency_ms: Some(120.0),
+                    down_mbps: Some(10.0),
+                    score: 0.0,
+                    measured_at: 100,
+                },
+                Measurement {
+                    node_name: "home".into(),
+                    tag: "provider-a · JP 02".into(),
+                    latency_ms: Some(30.0),
+                    down_mbps: Some(5.0),
+                    score: 0.0,
+                    measured_at: 100,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .record_manual_measurement("home", "provider-a · JP 02", Some(10.0), Some(50.0), 200)
+        .await
+        .unwrap();
+
+    let response = router(app.state.clone())
+        .oneshot(
+            request("PUT", "/api/nodes/home/mode")
+                .body(Body::from(json!({ "mode": "auto" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = body_json(response).await;
+    assert_eq!(body["selection"], "provider-a · JP 02");
+    assert_eq!(body["source"], "cached");
+    assert!(
+        agent.probes().is_empty(),
+        "a manual test must be enough to avoid probing again"
+    );
+}
+
+#[tokio::test]
+async fn enabling_auto_measures_when_nothing_is_cached() {
+    let app = app().await;
+    create_subscription(&app, "Provider A").await;
+    let agent = recording_agent(&app, false).await;
+
+    app.state
+        .store()
+        .set_selection_mode("home", SelectionMode::Manual)
+        .await
+        .unwrap();
+
+    let response = router(app.state.clone())
+        .oneshot(
+            request("PUT", "/api/nodes/home/mode")
+                .body(Body::from(json!({ "mode": "auto" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["source"], "measuring");
+
+    wait_for_evaluation(&app).await;
+    assert!(
+        !agent.probes().is_empty(),
+        "without cached measurements auto must run an evaluation"
+    );
+    assert_eq!(
+        app.state
+            .store()
+            .selection("home")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("provider-a · US 01")
+    );
+}
+
+#[tokio::test]
+async fn turning_auto_off_keeps_the_selection_made_in_sing_box() {
+    let app = app().await;
+    create_subscription(&app, "Provider A").await;
+    let agent = recording_agent(&app, true).await;
+
+    app.state
+        .store()
+        .set_selection("home", "provider-a · JP 02")
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .set_selection_mode("home", SelectionMode::Auto)
+        .await
+        .unwrap();
+    agent.set_current("provider-a · US 01");
+
+    // let the portal's own selection settle so the status is not treated as an
+    // echo of it
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let before = agent.messages().len();
+
+    agent
+        .send(AgentMessage::Status {
+            revision: String::new(),
+            selection: "provider-a · US 01".into(),
+            health: "ok".into(),
+            error: String::new(),
+        })
+        .await;
+
+    let mut report = None;
+    for _ in 0..100 {
+        report = app.state.store().report("home").await.unwrap();
+        if report
+            .as_ref()
+            .is_some_and(|report| report.selection == "provider-a · US 01")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(report.unwrap().selection, "provider-a · US 01");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let messages = agent.messages();
+    for message in &messages[before..] {
+        if let ServerMessage::Sync { selection, .. } = message {
+            assert_ne!(
+                selection, "provider-a · JP 02",
+                "auto mode must not switch the node picked inside sing-box back"
+            );
+        }
+    }
+
+    let response = router(app.state.clone())
+        .oneshot(
+            request("PUT", "/api/nodes/home/mode")
+                .body(Body::from(json!({ "mode": "manual" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = body_json(response).await;
+    assert_eq!(body["mode"], "manual");
+    assert_eq!(body["selection"], "provider-a · US 01");
+    assert_eq!(body["source"], "agent");
+    assert_eq!(
+        app.state
+            .store()
+            .selection("home")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("provider-a · US 01")
+    );
+    assert_eq!(
+        app.state
+            .store()
+            .selection_with_mode("home")
+            .await
+            .unwrap()
+            .unwrap()
+            .mode,
+        SelectionMode::Manual
+    );
+}
+
+#[tokio::test]
+async fn turning_auto_off_asks_the_agent_for_its_live_selection() {
+    let app = app().await;
+    create_subscription(&app, "Provider A").await;
+    let agent = recording_agent(&app, true).await;
+
+    app.state
+        .store()
+        .set_selection("home", "provider-a · JP 02")
+        .await
+        .unwrap();
+    app.state
+        .store()
+        .set_selection_mode("home", SelectionMode::Auto)
+        .await
+        .unwrap();
+    // no status report carries this yet: only the query can see it
+    agent.set_current("provider-a · US 01");
+
+    let response = router(app.state.clone())
+        .oneshot(
+            request("PUT", "/api/nodes/home/mode")
+                .body(Body::from(json!({ "mode": "manual" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = body_json(response).await;
+    assert_eq!(body["mode"], "manual");
+    assert_eq!(body["selection"], "provider-a · US 01");
+    assert_eq!(body["source"], "agent");
+    assert_eq!(
+        app.state
+            .store()
+            .selection("home")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("provider-a · US 01")
     );
 }
 

@@ -58,12 +58,13 @@ async fn supervise(state: AppState, socket: WebSocket) {
                 name,
                 version,
                 auto_measure,
-            }) => (name, version, auto_measure),
+                supports_selection_query,
+            }) => (name, version, auto_measure, supports_selection_query),
             _ => return,
         },
         _ => return,
     };
-    let (name, version, auto_measure) = hello;
+    let (name, version, auto_measure, supports_selection_query) = hello;
     if name.trim().is_empty() {
         return;
     }
@@ -71,7 +72,13 @@ async fn supervise(state: AppState, socket: WebSocket) {
     let (outbound, mut outbound_rx) = mpsc::channel::<ServerMessage>(32);
     state
         .registry()
-        .register(&name, &version, auto_measure, outbound.clone())
+        .register(
+            &name,
+            &version,
+            auto_measure,
+            supports_selection_query,
+            outbound.clone(),
+        )
         .await;
     if let Err(error) = state.store().seed_selection(&name, AUTO_TAG).await {
         tracing::warn!(%name, %error, "cannot seed machine selection");

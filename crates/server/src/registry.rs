@@ -13,6 +13,8 @@ struct ConnectedAgent {
     version: String,
     /// What the agent said about scheduled measurements when it connected.
     auto_measure: bool,
+    /// Whether this agent answers a current-selection query.
+    supports_selection_query: bool,
 }
 
 #[derive(Default)]
@@ -27,6 +29,7 @@ impl Registry {
         name: &str,
         version: &str,
         auto_measure: bool,
+        supports_selection_query: bool,
         outbound: mpsc::Sender<ServerMessage>,
     ) {
         self.agents.lock().await.insert(
@@ -35,6 +38,7 @@ impl Registry {
                 outbound,
                 version: version.to_string(),
                 auto_measure,
+                supports_selection_query,
             },
         );
     }
@@ -59,6 +63,14 @@ impl Registry {
             .await
             .get(name)
             .map(|agent| agent.auto_measure)
+    }
+
+    pub async fn supports_selection_query(&self, name: &str) -> bool {
+        self.agents
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|agent| agent.supports_selection_query)
     }
 
     pub async fn version(&self, name: &str) -> Option<String> {

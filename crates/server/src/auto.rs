@@ -160,6 +160,161 @@ async fn trigger_with_limit(
     true
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedChoice {
+    pub best: String,
+    pub score: f64,
+    pub switched: bool,
+}
+
+struct MeasurementRow {
+    measured_at: i64,
+    manual: bool,
+    tag: String,
+    latency_ms: Option<f64>,
+    down_mbps: Option<f64>,
+}
+
+struct Candidate {
+    tag: String,
+    score: f64,
+    latency_ms: f64,
+    down_mbps: Option<f64>,
+}
+
+/// Picks a selection from the measurements already on record instead of
+/// probing everything again. Only automatic and manual measurements are
+/// considered; `None` means there is nothing usable to decide from.
+pub async fn apply_cached(state: &AppState, machine: &str) -> ApiResult<Option<CachedChoice>> {
+    let Some(selection) = state.store().selection_with_mode(machine).await? else {
+        return Ok(None);
+    };
+    if selection.mode != SelectionMode::Auto {
+        return Ok(None);
+    }
+    // A running evaluation is already rewriting the measurements; do not
+    // decide from the half-written set.
+    if state
+        .evaluation(machine)
+        .await
+        .is_some_and(|evaluation| evaluation.running)
+    {
+        return Ok(None);
+    }
+
+    let tags = service::active_tags(state).await?;
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    let disabled = state.store().disabled_tags().await?;
+
+    // Merge both sources, letting the newest non-empty value of each field
+    // win. A manual test is explicit, so it also wins a tie.
+    let mut rows: Vec<MeasurementRow> = Vec::new();
+    for row in state.store().measurements(machine).await? {
+        rows.push(MeasurementRow {
+            measured_at: row.measured_at,
+            manual: false,
+            tag: row.tag,
+            latency_ms: row.latency_ms,
+            down_mbps: row.down_mbps,
+        });
+    }
+    for row in state.store().manual_measurements(machine).await? {
+        rows.push(MeasurementRow {
+            measured_at: row.measured_at,
+            manual: true,
+            tag: row.tag,
+            latency_ms: row.latency_ms,
+            down_mbps: row.down_mbps,
+        });
+    }
+    rows.sort_by_key(|row| (row.measured_at, row.manual));
+
+    let mut latest: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+    for row in rows {
+        let entry = latest.entry(row.tag).or_default();
+        if row.latency_ms.is_some() {
+            entry.0 = row.latency_ms;
+        }
+        if row.down_mbps.is_some() {
+            entry.1 = row.down_mbps;
+        }
+    }
+
+    let mut candidates: Vec<Candidate> = latest
+        .into_iter()
+        .filter(|(tag, _)| tags.contains(tag) && !disabled.contains(tag))
+        .filter_map(|(tag, (latency_ms, down_mbps))| {
+            let latency_ms = latency_ms?;
+            let score = state.config().score.score(latency_ms, down_mbps);
+            (score > 0.0).then_some(Candidate {
+                tag,
+                score,
+                latency_ms,
+                down_mbps,
+            })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                right
+                    .down_mbps
+                    .unwrap_or(0.0)
+                    .partial_cmp(&left.down_mbps.unwrap_or(0.0))
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                left.latency_ms
+                    .partial_cmp(&right.latency_ms)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| left.tag.cmp(&right.tag))
+    });
+
+    let best = &candidates[0];
+    let current = candidates.iter().find(|row| row.tag == selection.outbound);
+    let current_usable = current.is_some();
+    let current_score = current.map(|row| row.score).unwrap_or(0.0);
+    let switched = best.tag != selection.outbound
+        && (!current_usable
+            || should_switch(best.score, current_score, state.config().auto_margin));
+
+    if switched {
+        let applied = match service::select(state, machine, &best.tag).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                tracing::debug!(%machine, %error, "cached selection not applied");
+                false
+            }
+        };
+        state.store().set_selection(machine, &best.tag).await?;
+        state
+            .store()
+            .record_audit(
+                "auto",
+                "selection.cached",
+                machine,
+                &format!("tag={} score={:.1} applied={applied}", best.tag, best.score),
+            )
+            .await?;
+        state.notify_changed(&["nodes", "audit"]);
+    }
+
+    Ok(Some(CachedChoice {
+        best: best.tag.clone(),
+        score: best.score,
+        switched,
+    }))
+}
+
 /// Run a full evaluation for `machine`. The caller must already hold the
 /// evaluation slot from `begin_auto`; this records progress and releases it.
 pub async fn evaluate_locked(

@@ -154,6 +154,7 @@ impl Agent {
             name: self.config.node_name.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             auto_measure: self.config.auto_measure,
+            supports_selection_query: true,
         };
         send_message(&sender, &hello).await?;
         tracing::info!(portal = %url, "agent connected");
@@ -281,6 +282,13 @@ impl Agent {
                     },
                 }
             }
+            ServerMessage::CurrentSelection { id } => match self.api.current_selection().await {
+                Ok(selection) => AgentMessage::SelectionResult { id, selection },
+                Err(error) => AgentMessage::Error {
+                    id: Some(id),
+                    message: error.to_string(),
+                },
+            },
         }
     }
 
@@ -566,6 +574,16 @@ mod tests {
         match agent().handle(message).await {
             AgentMessage::Error { id, .. } => assert_eq!(id.as_deref(), Some("t1")),
             AgentMessage::TestResult { .. } => {}
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_a_current_selection_query_even_when_the_api_is_down() {
+        let message = ServerMessage::CurrentSelection { id: "q1".into() };
+        match agent().handle(message).await {
+            AgentMessage::Error { id, .. } => assert_eq!(id.as_deref(), Some("q1")),
+            AgentMessage::SelectionResult { .. } => {}
             other => panic!("unexpected reply {other:?}"),
         }
     }

@@ -20,6 +20,12 @@ pub enum ServerMessage {
         id: String,
         outbound: String,
     },
+    /// Asks the agent what the selector runs right now. Older agents do not
+    /// understand this, so the server only sends it after the agent said it
+    /// supports the query.
+    CurrentSelection {
+        id: String,
+    },
 }
 
 impl ServerMessage {
@@ -27,7 +33,8 @@ impl ServerMessage {
         match self {
             ServerMessage::Sync { id, .. }
             | ServerMessage::Test { id, .. }
-            | ServerMessage::Select { id, .. } => id,
+            | ServerMessage::Select { id, .. }
+            | ServerMessage::CurrentSelection { id } => id,
         }
     }
 }
@@ -42,6 +49,10 @@ pub enum AgentMessage {
         /// An older agent does not say, and is measured like before.
         #[serde(default = "default_true")]
         auto_measure: bool,
+        /// Whether the agent answers `CurrentSelection`. Missing on older
+        /// agents, which the server then leaves alone.
+        #[serde(default)]
+        supports_selection_query: bool,
     },
     Status {
         revision: String,
@@ -69,6 +80,10 @@ pub enum AgentMessage {
         id: String,
         applied: bool,
     },
+    SelectionResult {
+        id: String,
+        selection: String,
+    },
     Error {
         id: Option<String>,
         message: String,
@@ -85,7 +100,8 @@ impl AgentMessage {
             AgentMessage::Hello { .. } | AgentMessage::Status { .. } => None,
             AgentMessage::SyncResult { id, .. }
             | AgentMessage::TestResult { id, .. }
-            | AgentMessage::SelectResult { id, .. } => Some(id),
+            | AgentMessage::SelectResult { id, .. }
+            | AgentMessage::SelectionResult { id, .. } => Some(id),
             AgentMessage::Error { id, .. } => id.as_deref(),
         }
     }
@@ -109,6 +125,42 @@ mod tests {
         assert!(encoded.contains("\"type\":\"sync\""));
         let decoded: ServerMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(message, decoded);
+    }
+
+    #[test]
+    fn an_older_hello_does_not_claim_the_selection_query() {
+        let encoded = r#"{"type":"hello","name":"home","version":"0.1.0","auto_measure":true}"#;
+        match serde_json::from_str::<AgentMessage>(encoded).unwrap() {
+            AgentMessage::Hello {
+                supports_selection_query,
+                ..
+            } => assert!(!supports_selection_query),
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+
+    #[test]
+    fn current_selection_round_trip() {
+        let query = ServerMessage::CurrentSelection { id: "q1".into() };
+        assert_eq!(query.id(), "q1");
+        let encoded = serde_json::to_string(&query).unwrap();
+        assert!(encoded.contains("\"type\":\"currentSelection\""));
+        assert_eq!(
+            query,
+            serde_json::from_str::<ServerMessage>(&encoded).unwrap()
+        );
+
+        let reply = AgentMessage::SelectionResult {
+            id: "q1".into(),
+            selection: "sub · node".into(),
+        };
+        assert_eq!(reply.id(), Some("q1"));
+        let encoded = serde_json::to_string(&reply).unwrap();
+        assert!(encoded.contains("\"type\":\"selectionResult\""));
+        assert_eq!(
+            reply,
+            serde_json::from_str::<AgentMessage>(&encoded).unwrap()
+        );
     }
 
     #[test]

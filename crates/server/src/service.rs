@@ -6,7 +6,7 @@ use sing_portal_core::detect::{Format, parse_subscription};
 use sing_portal_core::model::outbound_tag;
 use sing_portal_core::protocol::{AgentMessage, ServerMessage};
 use sing_portal_core::render::{AUTO_TAG, DIRECT_TAG};
-use sing_portal_store::{NodeReport, Source, Subscription};
+use sing_portal_store::{NodeReport, SelectionMode, Source, Subscription};
 
 use crate::error::{ApiError, ApiResult};
 use crate::fetch;
@@ -302,6 +302,37 @@ pub async fn select(state: &AppState, machine: &str, outbound: &str) -> ApiResul
     }
 }
 
+/// Best-effort read of the selector the agent currently runs. Older agents do
+/// not answer the query and return `None`.
+pub async fn current_selection(state: &AppState, machine: &str) -> Option<String> {
+    if !state.registry().supports_selection_query(machine).await {
+        return None;
+    }
+
+    let message = ServerMessage::CurrentSelection {
+        id: uuid::Uuid::now_v7().to_string(),
+    };
+    match state
+        .registry()
+        .request(machine, message, Duration::from_secs(3))
+        .await
+    {
+        Ok(AgentMessage::SelectionResult { selection, .. }) => Some(selection),
+        Ok(AgentMessage::Error { message, .. }) => {
+            tracing::debug!(%machine, %message, "agent cannot report its current selection");
+            None
+        }
+        Ok(other) => {
+            tracing::debug!(%machine, reply = ?other, "unexpected current-selection reply");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%machine, %error, "current-selection query failed");
+            None
+        }
+    }
+}
+
 pub async fn push_state(state: &AppState, machine: &str) -> ApiResult<()> {
     let outbounds = active_outbounds(state).await?;
     let revision = sing_portal_core::canonical::revision(&outbounds);
@@ -327,6 +358,11 @@ pub async fn push_state(state: &AppState, machine: &str) -> ApiResult<()> {
         .await
 }
 
+/// How long a portal-driven switch needs to land before the agent's reported
+/// selection is taken at face value again. Without this, a status frame that
+/// was produced before the switch could undo it.
+const SELECTION_ECHO_SECS: i64 = 2;
+
 pub async fn push_state_if_changed(
     state: &AppState,
     machine: &str,
@@ -335,11 +371,29 @@ pub async fn push_state_if_changed(
 ) -> ApiResult<()> {
     let outbounds = active_outbounds(state).await?;
     let revision = sing_portal_core::canonical::revision(&outbounds);
-    let selection = state
-        .store()
-        .selection(machine)
-        .await?
-        .unwrap_or_else(|| AUTO_TAG.to_string());
+    let (current, mode, updated_at) = match state.store().selection_with_mode(machine).await? {
+        Some(selection) => (selection.outbound, selection.mode, selection.updated_at),
+        None => (AUTO_TAG.to_string(), SelectionMode::Auto, 0),
+    };
+
+    // In auto mode a different selection means either the last switch has not
+    // reached sing-box yet or the user picked a node there by hand. Once the
+    // switch had time to land, follow the agent instead of switching the
+    // user's choice back.
+    let evaluation_running = state
+        .evaluation(machine)
+        .await
+        .is_some_and(|evaluation| evaluation.running);
+    let recent = sing_portal_store::now().saturating_sub(updated_at) < SELECTION_ECHO_SECS;
+    let selection = if mode == SelectionMode::Auto
+        && !evaluation_running
+        && !recent
+        && !reported_selection.is_empty()
+    {
+        reported_selection.to_string()
+    } else {
+        current
+    };
 
     if revision == reported_revision && selection == reported_selection {
         return Ok(());

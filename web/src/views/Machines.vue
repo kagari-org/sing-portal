@@ -230,8 +230,16 @@ async function remove(machine: Machine) {
 async function setMode(machine: Machine, auto: boolean) {
   if (auto === (machine.mode === 'auto')) return
   try {
-    await api.setMode(machine.name, auto ? 'auto' : 'manual')
-    message.success(`${machine.name}: ${auto ? 'auto' : 'manual'} selection`)
+    const result = await api.setMode(machine.name, auto ? 'auto' : 'manual')
+    const detail =
+      result.source === 'cached'
+        ? ' · using the last measurements'
+        : result.source === 'measuring'
+          ? ' · measuring now'
+          : result.source === 'agent'
+            ? ` · kept ${result.selection} from sing-box`
+            : ''
+    message.success(`${machine.name}: ${auto ? 'auto' : 'manual'} selection${detail}`)
     await store.refreshSilently()
   } catch (error) {
     message.error((error as Error).message)

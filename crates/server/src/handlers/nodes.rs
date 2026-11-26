@@ -165,22 +165,91 @@ pub async fn set_mode(
         ApiError::BadRequest(format!("unsupported selection mode `{}`", request.mode))
     })?;
 
+    let previous = state.store().selection_with_mode(&name).await?;
+
+    // Turning auto off should keep whatever the user picked inside sing-box.
+    // The agent knows its real selector, so ask it first and fall back to the
+    // last report when it cannot answer.
+    let mut adopted = None;
+    if mode == SelectionMode::Manual
+        && previous
+            .as_ref()
+            .is_some_and(|selection| selection.mode == SelectionMode::Auto)
+    {
+        let tags = service::active_tags(&state).await?;
+        let observed = match service::current_selection(&state, &name).await {
+            Some(selection) => Some(selection),
+            None => state
+                .store()
+                .report(&name)
+                .await?
+                .filter(|report| {
+                    previous
+                        .as_ref()
+                        .is_some_and(|selection| report.reported_at > selection.updated_at)
+                })
+                .map(|report| report.selection),
+        };
+        if let Some(selection) = observed {
+            let changed = previous
+                .as_ref()
+                .is_some_and(|previous| previous.outbound != selection);
+            if changed && service::is_valid_choice(&selection, &tags) {
+                adopted = Some(selection);
+            }
+        }
+    }
+
     state.store().set_selection_mode(&name, mode).await?;
+    if let Some(outbound) = &adopted {
+        state.store().set_selection(&name, outbound).await?;
+    }
     state
         .store()
         .record_audit("ui", "selection.mode", &name, mode.as_str())
         .await?;
+    if let Some(outbound) = &adopted {
+        state
+            .store()
+            .record_audit(
+                "ui",
+                "selection.adopt",
+                &name,
+                &format!("outbound={outbound}"),
+            )
+            .await?;
+    }
+
+    let source = match mode {
+        SelectionMode::Auto => match crate::auto::apply_cached(&state, &name).await? {
+            // Reusing the last measurements is the point here: no full
+            // evaluation and no clearing of what is already known.
+            Some(_) => "cached",
+            None => {
+                spawn_evaluation(&state, &name).await;
+                "measuring"
+            }
+        },
+        SelectionMode::Manual if adopted.is_some() => "agent",
+        SelectionMode::Manual => "kept",
+    };
 
     if let Err(error) = service::push_state(&state, &name).await {
         tracing::warn!(%name, %error, "cannot push selection mode to agent");
     }
     state.notify_changed(&["nodes", "audit"]);
 
-    if mode == SelectionMode::Auto {
-        spawn_evaluation(&state, &name).await;
-    }
+    let selection = state
+        .store()
+        .selection(&name)
+        .await?
+        .unwrap_or_else(|| AUTO_TAG.to_string());
 
-    Ok(Json(json!({ "mode": mode.as_str() })))
+    Ok(Json(json!({
+        "mode": mode.as_str(),
+        "selection": selection,
+        "source": source,
+    })))
 }
 
 /// Forgets a machine. Only allowed while its agent is away: a connected agent

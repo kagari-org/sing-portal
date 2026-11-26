@@ -131,6 +131,14 @@ export interface SelectionResult {
   applied: boolean
 }
 
+export type ModeSource = 'cached' | 'measuring' | 'agent' | 'kept'
+
+export interface ModeResult {
+  mode: 'auto' | 'manual'
+  selection: string
+  source: ModeSource
+}
+
 export interface AuditEntry {
   id: number
   at: number
@@ -213,7 +221,7 @@ export const api = {
   getEvaluation: (machine: string) =>
     request<EvaluationState | null>(`/api/nodes/${machine}/evaluation`),
   setMode: (machine: string, mode: 'auto' | 'manual') =>
-    request<{ mode: string }>(`/api/nodes/${machine}/mode`, {
+    request<ModeResult>(`/api/nodes/${machine}/mode`, {
       method: 'PUT',
       body: JSON.stringify({ mode }),
     }),

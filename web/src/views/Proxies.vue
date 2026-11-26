@@ -477,9 +477,17 @@ async function toggleAuto(value: boolean) {
   if (!machine || value === (machine.mode === 'auto')) return
   modeBusy.value = true
   try {
-    await api.setMode(machine.name, value ? 'auto' : 'manual')
+    const result = await api.setMode(machine.name, value ? 'auto' : 'manual')
     await store.refreshSilently()
-    message.success(`${machine.name}: ${value ? 'auto' : 'manual'} selection`)
+    const detail =
+      result.source === 'cached'
+        ? ' · using the last measurements'
+        : result.source === 'measuring'
+          ? ' · measuring now'
+          : result.source === 'agent'
+            ? ` · kept ${result.selection} from sing-box`
+            : ''
+    message.success(`${machine.name}: ${value ? 'auto' : 'manual'} selection${detail}`)
   } catch (error) {
     message.error((error as Error).message)
   } finally {

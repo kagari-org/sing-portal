@@ -1096,6 +1096,99 @@ fn with_bearer(url: &str, token: &str) -> tokio_tungstenite::tungstenite::http::
     request
 }
 
+type AgentSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_agent(address: std::net::SocketAddr, name: &str) -> AgentSocket {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{address}/api/v1/agent/ws"))
+            .await
+            .unwrap();
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&AgentMessage::Hello {
+                name: name.into(),
+                version: "test".into(),
+                auto_measure: true,
+                supports_selection_query: false,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = frame else {
+        panic!("expected the initial sync");
+    };
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(&text).unwrap(),
+        ServerMessage::Sync { .. }
+    ));
+    socket
+}
+
+#[tokio::test]
+async fn a_reconnect_survives_the_old_connection_cleanup() {
+    let app = app().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = app.state.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(state)).await.unwrap();
+    });
+
+    let mut first = connect_agent(address, "home").await;
+    let mut second = connect_agent(address, "home").await;
+    assert!(app.state.registry().is_connected("home").await);
+
+    // The old socket going away must not unregister the connection that
+    // replaced it while the reconnect was in flight.
+    first.send(Message::Close(None)).await.unwrap();
+    drop(first);
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            app.state.registry().is_connected("home").await,
+            "the old connection removed the newer one"
+        );
+    }
+
+    app.state
+        .registry()
+        .send(
+            "home",
+            ServerMessage::Sync {
+                id: "after-reconnect".into(),
+                revision: "none".into(),
+                selection_revision: "none".into(),
+                selection: "s_auto".into(),
+                outbounds: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), second.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = frame else {
+        panic!("expected a sync");
+    };
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(&text).unwrap(),
+        ServerMessage::Sync { id, .. } if id == "after-reconnect"
+    ));
+
+    server.abort();
+}
+
 /// A fake agent for `home` that records which outbounds it was asked to probe,
 /// so a test can tell a real evaluation from a skipped one.
 struct RecordingAgent {

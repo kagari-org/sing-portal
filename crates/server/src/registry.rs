@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sing_portal_core::protocol::{AgentMessage, ServerMessage};
@@ -9,6 +10,9 @@ use crate::error::{ApiError, ApiResult};
 
 #[derive(Clone)]
 struct ConnectedAgent {
+    /// Identifies this websocket, so an older connection that ends late cannot
+    /// unregister the newer one that replaced it.
+    connection: u64,
     outbound: mpsc::Sender<ServerMessage>,
     version: String,
     /// What the agent said about scheduled measurements when it connected.
@@ -21,6 +25,7 @@ struct ConnectedAgent {
 pub struct Registry {
     agents: Mutex<HashMap<String, ConnectedAgent>>,
     pending: Mutex<HashMap<String, oneshot::Sender<AgentMessage>>>,
+    next_connection: AtomicU64,
 }
 
 impl Registry {
@@ -31,20 +36,32 @@ impl Registry {
         auto_measure: bool,
         supports_selection_query: bool,
         outbound: mpsc::Sender<ServerMessage>,
-    ) {
+    ) -> u64 {
+        let connection = self.next_connection.fetch_add(1, Ordering::Relaxed) + 1;
         self.agents.lock().await.insert(
             name.to_string(),
             ConnectedAgent {
+                connection,
                 outbound,
                 version: version.to_string(),
                 auto_measure,
                 supports_selection_query,
             },
         );
+        connection
     }
 
-    pub async fn unregister(&self, name: &str) {
-        self.agents.lock().await.remove(name);
+    /// Removes `name` only when `connection` is still the active websocket. A
+    /// reconnect can register a new connection before the old socket's read
+    /// loop notices it is gone; the old loop must not evict the new one.
+    pub async fn unregister(&self, name: &str, connection: u64) {
+        let mut agents = self.agents.lock().await;
+        if agents
+            .get(name)
+            .is_some_and(|agent| agent.connection == connection)
+        {
+            agents.remove(name);
+        }
     }
 
     pub async fn names(&self) -> Vec<String> {

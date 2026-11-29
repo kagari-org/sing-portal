@@ -27,6 +27,8 @@ pub use host::{Host, HostError, HostResult};
 pub use status::{ConnectionState, RuntimeStatus};
 
 const RENDERER_VERSION: u32 = 6;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 use tester::{Kind, Tester};
 
 #[derive(Default)]
@@ -142,10 +144,13 @@ impl Agent {
         let (mut sink, mut stream) = socket.split();
 
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Message>(64);
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             while let Some(message) = receiver.recv().await {
-                if sink.send(message).await.is_err() {
-                    break;
+                // A socket that stops draining would otherwise hang this
+                // task, and with it the whole session.
+                match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
             }
         });
@@ -188,6 +193,7 @@ impl Agent {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
 
+        let mut writer_done = false;
         let result = loop {
             tokio::select! {
                 frame = stream.next() => {
@@ -234,11 +240,22 @@ impl Agent {
                     let status = self.status().await;
                     send_message(&sender, &status).await?;
                 }
+                // The writer exits when a send fails or times out; the session
+                // must end so the retry loop opens a fresh connection.
+                _ = &mut writer => {
+                    writer_done = true;
+                    break Ok(());
+                }
             }
         };
 
         drop(sender);
-        let _ = writer.await;
+        if !writer_done {
+            // Give queued replies a chance to leave before dropping the
+            // socket, but never wait forever on one that stopped draining.
+            let _ = tokio::time::timeout(FLUSH_TIMEOUT, &mut writer).await;
+        }
+        writer.abort();
         result
     }
 

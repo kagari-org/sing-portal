@@ -70,7 +70,7 @@ async fn supervise(state: AppState, socket: WebSocket) {
     }
 
     let (outbound, mut outbound_rx) = mpsc::channel::<ServerMessage>(32);
-    state
+    let connection = state
         .registry()
         .register(
             &name,
@@ -83,7 +83,7 @@ async fn supervise(state: AppState, socket: WebSocket) {
     if let Err(error) = state.store().seed_selection(&name, AUTO_TAG).await {
         tracing::warn!(%name, %error, "cannot seed machine selection");
     }
-    tracing::info!(%name, %version, "agent connected");
+    tracing::info!(%name, %version, %connection, "agent connected");
     state.notify_changed(&["nodes"]);
 
     let mut writer = tokio::spawn(async move {
@@ -124,8 +124,8 @@ async fn supervise(state: AppState, socket: WebSocket) {
     }
 
     writer.abort();
-    state.registry().unregister(&name).await;
-    tracing::info!(%name, "agent disconnected");
+    state.registry().unregister(&name, connection).await;
+    tracing::info!(%name, %connection, "agent disconnected");
     state.notify_changed(&["nodes"]);
 }
 

@@ -1491,7 +1491,7 @@ async fn enabling_auto_measures_when_nothing_is_cached() {
 }
 
 #[tokio::test]
-async fn turning_auto_off_keeps_the_selection_made_in_sing_box() {
+async fn a_manual_selection_in_sing_box_switches_to_manual_mode() {
     let app = app().await;
     create_subscription(&app, "Provider A").await;
     let agent = recording_agent(&app, true).await;
@@ -1522,18 +1522,30 @@ async fn turning_auto_off_keeps_the_selection_made_in_sing_box() {
         })
         .await;
 
-    let mut report = None;
+    let mut switched = None;
     for _ in 0..100 {
-        report = app.state.store().report("home").await.unwrap();
-        if report
-            .as_ref()
-            .is_some_and(|report| report.selection == "provider-a · US 01")
-        {
+        let current = app
+            .state
+            .store()
+            .selection_with_mode("home")
+            .await
+            .unwrap()
+            .expect("machine selection");
+        let done =
+            current.mode == SelectionMode::Manual && current.outbound == "provider-a · US 01";
+        switched = Some(current);
+        if done {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(report.unwrap().selection, "provider-a · US 01");
+    let switched = switched.expect("machine selection");
+    assert_eq!(
+        switched.mode,
+        SelectionMode::Manual,
+        "a node picked inside sing-box must turn automatic selection off"
+    );
+    assert_eq!(switched.outbound, "provider-a · US 01");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     let messages = agent.messages();
@@ -1541,44 +1553,10 @@ async fn turning_auto_off_keeps_the_selection_made_in_sing_box() {
         if let ServerMessage::Sync { selection, .. } = message {
             assert_ne!(
                 selection, "provider-a · JP 02",
-                "auto mode must not switch the node picked inside sing-box back"
+                "the manual pick must not be switched back"
             );
         }
     }
-
-    let response = router(app.state.clone())
-        .oneshot(
-            request("PUT", "/api/nodes/home/mode")
-                .body(Body::from(json!({ "mode": "manual" }).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = body_json(response).await;
-    assert_eq!(body["mode"], "manual");
-    assert_eq!(body["selection"], "provider-a · US 01");
-    assert_eq!(body["source"], "agent");
-    assert_eq!(
-        app.state
-            .store()
-            .selection("home")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("provider-a · US 01")
-    );
-    assert_eq!(
-        app.state
-            .store()
-            .selection_with_mode("home")
-            .await
-            .unwrap()
-            .unwrap()
-            .mode,
-        SelectionMode::Manual
-    );
 }
 
 #[tokio::test]

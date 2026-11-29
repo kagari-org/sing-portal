@@ -164,6 +164,15 @@ async fn dispatch(state: &AppState, name: &str, message: AgentMessage) {
                 Ok(false) => {}
                 Err(error) => tracing::warn!(%name, %error, "cannot store agent status"),
             }
+            match service::adopt_manual_selection(state, name, &reported_selection).await {
+                Ok(true) => tracing::info!(
+                    %name,
+                    outbound = %reported_selection,
+                    "selection made in sing-box, switched to manual mode"
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%name, %error, "cannot adopt manual selection"),
+            }
             if degraded {
                 maybe_recover(state, name).await;
             }

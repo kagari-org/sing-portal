@@ -363,6 +363,58 @@ pub async fn push_state(state: &AppState, machine: &str) -> ApiResult<()> {
 /// was produced before the switch could undo it.
 const SELECTION_ECHO_SECS: i64 = 2;
 
+/// A reported selection the portal did not command means the user changed the
+/// node inside sing-box. Follow that choice by switching the machine to manual
+/// mode, so the portal shows the node the user runs and no later cycle
+/// switches it back.
+pub async fn adopt_manual_selection(
+    state: &AppState,
+    machine: &str,
+    reported: &str,
+) -> ApiResult<bool> {
+    let Some(selection) = state.store().selection_with_mode(machine).await? else {
+        return Ok(false);
+    };
+    if selection.mode != SelectionMode::Auto
+        || selection.outbound == reported
+        || reported.trim().is_empty()
+    {
+        return Ok(false);
+    }
+    if state
+        .evaluation(machine)
+        .await
+        .is_some_and(|evaluation| evaluation.running)
+    {
+        return Ok(false);
+    }
+    if sing_portal_store::now().saturating_sub(selection.updated_at) < SELECTION_ECHO_SECS {
+        return Ok(false);
+    }
+
+    let tags = active_tags(state).await?;
+    if !is_valid_choice(reported, &tags) {
+        return Ok(false);
+    }
+
+    state.store().set_selection(machine, reported).await?;
+    state
+        .store()
+        .set_selection_mode(machine, SelectionMode::Manual)
+        .await?;
+    state
+        .store()
+        .record_audit(
+            "agent",
+            "selection.manual",
+            machine,
+            &format!("previous={} outbound={reported}", selection.outbound),
+        )
+        .await?;
+    state.notify_changed(&["nodes", "audit"]);
+    Ok(true)
+}
+
 pub async fn push_state_if_changed(
     state: &AppState,
     machine: &str,

@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "nixpkgs";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-parts.url = "flake-parts";
     rust-overlay.url = "github:oxalica/rust-overlay";
   };
@@ -155,7 +155,8 @@
         src = source;
         cargoLock.lockFile = ./Cargo.lock;
         doCheck = false;
-        nativeBuildInputs = [ pkgs.protobuf ];
+        nativeBuildInputs = [ pkgs.protobuf pkgs.pkg-config ];
+        buildInputs = [ pkgs.sqlite ];
         postPatch = ''
           mkdir -p web/dist
           cp -a ${web}/. web/dist/
